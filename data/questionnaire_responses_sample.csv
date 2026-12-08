@@ -1,0 +1,21 @@
+respondent_id,respondent_name,query_id,query_text,search_freq,topic_familiarity,a_s1,a_s2,a_s3,a_s4,a_s5,a_s6,b_s1,b_s2,b_s3,b_s4,b_s5,b_s6,preference,reason,timestamp
+DEMO_R01,Responden Simulasi 01,Q01,object detection segmentation deep learning,Kadang-kadang,Belum familiar,3,4,2,2,4,TM,5,4,5,TM,5,4,Keduanya kurang membantu,,2026-12-08T14:01:00
+DEMO_R02,Responden Simulasi 02,Q02,recommendation system user preference,Kadang-kadang,Belum familiar,4,4,3,3,5,4,5,4,3,3,5,4,Daftar B,Makalah peringkat #1 pada Daftar B langsung sesuai maksud pencarian.,2026-12-08T14:02:00
+DEMO_R03,Responden Simulasi 03,Q03,neural information retrieval ranking,Kadang-kadang,Sedikit familiar,3,5,3,4,4,3,4,5,5,5,4,4,Daftar B,,2026-12-08T14:03:00
+DEMO_R04,Responden Simulasi 04,Q04,recommendation 2020,Sering,Sedikit familiar,5,2,2,4,3,5,5,3,5,4,4,4,Keduanya kurang membantu,,2026-12-08T14:04:00
+DEMO_R05,Responden Simulasi 05,Q05,cs.IR neural query,Sering,Sedikit familiar,3,4,4,3,4,3,TM,3,5,4,5,3,Daftar B,Judul dan cuplikan abstrak pada Daftar B lebih cepat membantu menemukan makalah inti.,2026-12-08T14:05:00
+DEMO_R06,Responden Simulasi 06,Q01,object detection segmentation deep learning,Sering,Sedikit familiar,3,4,3,4,4,4,4,4,4,4,5,5,Keduanya sama membantu,Kedua daftar sama-sama menampilkan makalah inti pada 3 peringkat teratas.,2026-12-08T14:06:00
+DEMO_R07,Responden Simulasi 07,Q02,recommendation system user preference,Kadang-kadang,Cukup familiar,4,3,3,2,4,4,5,3,5,4,4,4,Keduanya sama membantu,Kedua daftar sama-sama menampilkan makalah inti pada 3 peringkat teratas.,2026-12-08T14:07:00
+DEMO_R08,Responden Simulasi 08,Q03,neural information retrieval ranking,Jarang,Sangat familiar,5,4,3,3,4,3,4,5,4,4,5,4,Daftar A,"Pada Daftar A, makalah peringkat #1 lebih dekat dengan kebutuhan pencarian saya.",2026-12-08T14:08:00
+DEMO_R09,Responden Simulasi 09,Q04,recommendation 2020,Kadang-kadang,Sangat familiar,5,3,4,2,4,4,4,5,5,4,4,5,Daftar B,Judul dan cuplikan abstrak pada Daftar B lebih cepat membantu menemukan makalah inti.,2026-12-08T14:09:00
+DEMO_R10,Responden Simulasi 10,Q05,cs.IR neural query,Sangat sering,Belum familiar,3,4,3,4,4,4,TM,4,5,3,5,5,Daftar A,"Pada Daftar A, makalah peringkat #1 lebih dekat dengan kebutuhan pencarian saya.",2026-12-08T14:10:00
+DEMO_R11,Responden Simulasi 11,Q01,object detection segmentation deep learning,Kadang-kadang,Sedikit familiar,2,4,3,5,4,3,5,3,4,4,4,5,Daftar B,Tiga hasil teratas di Daftar B lebih konsisten dan judulnya sesuai kata kunci.,2026-12-08T14:11:00
+DEMO_R12,Responden Simulasi 12,Q02,recommendation system user preference,Sering,Sedikit familiar,4,4,3,4,4,5,4,5,4,4,4,5,Daftar B,,2026-12-08T14:12:00
+DEMO_R13,Responden Simulasi 13,Q03,neural information retrieval ranking,Sering,Sedikit familiar,3,2,3,4,4,TM,4,5,4,5,5,5,Daftar B,Daftar B menempatkan makalah yang paling relevan di urutan awal (peringkat 1 dan 2).,2026-12-08T14:13:00
+DEMO_R14,Responden Simulasi 14,Q04,recommendation 2020,Tidak pernah,Sangat familiar,4,4,2,3,5,3,4,4,4,5,5,4,Daftar B,Daftar B menempatkan makalah yang paling relevan di urutan awal (peringkat 1 dan 2).,2026-12-08T14:14:00
+DEMO_R15,Responden Simulasi 15,Q05,cs.IR neural query,Sering,Cukup familiar,3,3,5,4,5,2,4,5,3,5,4,4,Daftar A,"Pada Daftar A, makalah peringkat #1 lebih dekat dengan kebutuhan pencarian saya.",2026-12-08T14:15:00
+DEMO_R16,Responden Simulasi 16,Q01,object detection segmentation deep learning,Jarang,Cukup familiar,TM,4,3,5,3,4,5,5,5,5,4,4,Keduanya sama membantu,,2026-12-08T14:16:00
+DEMO_R17,Responden Simulasi 17,Q02,recommendation system user preference,Kadang-kadang,Sedikit familiar,4,3,3,3,4,2,5,3,4,4,5,5,Keduanya sama membantu,,2026-12-08T14:17:00
+DEMO_R18,Responden Simulasi 18,Q03,neural information retrieval ranking,Kadang-kadang,Belum familiar,4,5,4,4,4,2,5,4,3,3,5,5,Daftar B,Makalah peringkat #1 pada Daftar B langsung sesuai maksud pencarian.,2026-12-08T14:18:00
+DEMO_R19,Responden Simulasi 19,Q04,recommendation 2020,Kadang-kadang,Sedikit familiar,3,3,3,3,3,3,5,3,5,4,4,4,Daftar B,Judul dan cuplikan abstrak pada Daftar B lebih cepat membantu menemukan makalah inti.,2026-12-08T14:19:00
+DEMO_R20,Responden Simulasi 20,Q05,cs.IR neural query,Kadang-kadang,Cukup familiar,4,2,TM,4,4,2,5,5,5,5,4,4,Daftar B,Daftar B menempatkan makalah yang paling relevan di urutan awal (peringkat 1 dan 2).,2026-12-08T14:20:00

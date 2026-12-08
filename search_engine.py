@@ -1,4 +1,4 @@
-"""Multi-field academic paper search engine (SQLite + BM25F) and evaluation suite."""
+"""Multi-field academic paper search engine (SQLite + BM25F + TF-IDF baseline) and A/B questionnaire evaluator."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import csv
 import math
 import re
 import sqlite3
+import statistics
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import contextmanager
@@ -13,6 +14,11 @@ from pathlib import Path
 from typing import Iterator
 
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
+
+try:
+    from scipy.stats import wilcoxon
+except ImportError:
+    wilcoxon = None
 
 DATA_DIR = Path(__file__).parent / "data"
 DEFAULT_CSV_PATH = DATA_DIR / "papers.csv"
@@ -34,6 +40,59 @@ FIELD_B = {
 }
 ALL_FIELDS = tuple(FIELD_WEIGHTS.keys())
 TEXT_FIELDS = {"title", "abstract"}
+
+SEARCH_FREQ_OPTIONS = (
+    "Tidak pernah",
+    "Jarang",
+    "Kadang-kadang",
+    "Sering",
+    "Sangat sering",
+)
+FAMILIARITY_OPTIONS = (
+    "Belum familiar",
+    "Sedikit familiar",
+    "Cukup familiar",
+    "Sangat familiar",
+)
+PREFERENCE_OPTIONS = (
+    "Daftar A",
+    "Daftar B",
+    "Keduanya sama membantu",
+    "Keduanya kurang membantu",
+    "Tidak dapat menilai",
+)
+LIKERT_OPTIONS = ("1", "2", "3", "4", "5", "TM")
+QUESTIONNAIRE_STATEMENTS = (
+    ("s1", "Makalah pada peringkat pertama sesuai dengan maksud pencarian."),
+    ("s2", "Sebagian besar makalah pada tiga peringkat teratas relevan dengan maksud pencarian."),
+    ("s3", "Makalah yang paling relevan muncul lebih awal dalam daftar."),
+    ("s4", "Saya menemukan makalah yang sesuai tanpa perlu melihat seluruh daftar."),
+    ("s5", "Judul dan cuplikan abstrak membantu saya menilai relevansi makalah."),
+    ("s6", "Secara keseluruhan, saya puas dengan hasil pada daftar ini."),
+)
+QUESTIONNAIRE_CSV_HEADER = [
+    "respondent_id",
+    "respondent_name",
+    "query_id",
+    "query_text",
+    "search_freq",
+    "topic_familiarity",
+    "a_s1",
+    "a_s2",
+    "a_s3",
+    "a_s4",
+    "a_s5",
+    "a_s6",
+    "b_s1",
+    "b_s2",
+    "b_s3",
+    "b_s4",
+    "b_s5",
+    "b_s6",
+    "preference",
+    "reason",
+    "timestamp",
+]
 
 
 def stem_token(token: str) -> str:
@@ -85,7 +144,7 @@ def preprocess_field(field: str, text: str) -> list[str]:
 
 
 class PaperSearchEngine:
-    """Inverted-index multi-field BM25F search engine backed by SQLite."""
+    """Inverted-index search engine supporting multi-field BM25F and TF-IDF abstract baseline."""
 
     def __init__(
         self,
@@ -160,7 +219,7 @@ class PaperSearchEngine:
             )
 
     def build_index(self) -> None:
-        """Build multi-field inverted index, vocabulary, BM25 IDF, and field lengths."""
+        """Build multi-field BM25F index and baseline TF-IDF abstract-only index."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT doc_id, title, authors, year, categories, abstract FROM papers ORDER BY doc_id"
@@ -173,6 +232,7 @@ class PaperSearchEngine:
         )
         df: Counter[str] = Counter()
 
+        tfidf_counts: dict[int, Counter[str]] = {}
         for row in rows:
             doc_id = int(row["doc_id"])
             doc_terms: set[str] = set()
@@ -185,6 +245,11 @@ class PaperSearchEngine:
             for term in doc_terms:
                 df[term] += 1
 
+            # Baseline TF-IDF abstract-only tokens (matching Praktikum_IR_Pencarian_Abstrak.ipynb).
+            tfidf_counts[doc_id] = Counter(
+                re.findall(r"[a-z0-9]+", (row["abstract"] or "").lower())
+            )
+
         self.avgdl: dict[str, float] = {
             f: (sum(lengths.values()) / self.num_docs if self.num_docs else 1.0) or 1.0
             for f, lengths in self.dl.items()
@@ -196,6 +261,49 @@ class PaperSearchEngine:
             term: math.log((self.num_docs - freq + 0.5) / (freq + 0.5) + 1.0)
             for term, freq in df.items()
         }
+
+        tfidf_df = Counter(term for terms in tfidf_counts.values() for term in terms)
+        self.tfidf_idf: dict[str, float] = {
+            term: 1.0 + math.log((1 + self.num_docs) / (1 + freq))
+            for term, freq in tfidf_df.items()
+        }
+        self.tfidf_postings: dict[str, dict[int, float]] = defaultdict(dict)
+        self.tfidf_norms: dict[int, float] = {}
+        for doc_id, terms in tfidf_counts.items():
+            weights = {t: tf * self.tfidf_idf[t] for t, tf in terms.items()}
+            self.tfidf_norms[doc_id] = math.sqrt(sum(w * w for w in weights.values())) or 1.0
+            for term, weight in weights.items():
+                self.tfidf_postings[term][doc_id] = weight
+
+    def _fetch_results(
+        self,
+        ranked: list[tuple[int, float]],
+        matched_fields_map: dict[int, list[str]],
+    ) -> list[dict]:
+        """Hydrate ranked (doc_id, score) tuples with paper metadata from SQLite."""
+        if not ranked:
+            return []
+        doc_ids = [doc_id for doc_id, _ in ranked]
+        placeholders = ",".join("?" for _ in doc_ids)
+        with self._connect() as conn:
+            meta_rows = {
+                int(r["doc_id"]): dict(r)
+                for r in conn.execute(
+                    f"SELECT doc_id, arxiv_id, title, authors, year, categories, abstract, url "
+                    f"FROM papers WHERE doc_id IN ({placeholders})",
+                    doc_ids,
+                ).fetchall()
+            }
+        return [
+            {
+                "rank": rank,
+                "doc_id": doc_id,
+                "score": round(score, 4),
+                "matched_fields": matched_fields_map[doc_id],
+                **meta_rows[doc_id],
+            }
+            for rank, (doc_id, score) in enumerate(ranked, 1)
+        ]
 
     def _query_terms_by_field(self, query: str, field: str) -> list[dict[str, tuple[str, ...]]]:
         """Map each unique query unit to candidate indexed terms per active field."""
@@ -252,7 +360,6 @@ class PaperSearchEngine:
         matched_fields: dict[int, set[str]] = defaultdict(set)
 
         for unit in query_units:
-            # Collect per-doc normalized pseudo-tf across active fields for this query concept.
             doc_pseudo_tf: dict[int, float] = defaultdict(float)
             rep_idf = 0.0
             for f in active_fields:
@@ -280,89 +387,82 @@ class PaperSearchEngine:
                         rep_idf * (pseudo_tf * (k1 + 1.0)) / (pseudo_tf + k1)
                     )
 
-        if not scores:
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:k]
+        ordered_map = {
+            doc_id: [f for f in ALL_FIELDS if f in matched_fields[doc_id]]
+            for doc_id, _ in ranked
+        }
+        return self._fetch_results(ranked, ordered_map)
+
+    def search_tfidf_abstract(self, query: str, k: int = 5) -> list[dict]:
+        """Baseline TF-IDF cosine ranking on abstract only (Praktikum IR baseline)."""
+        if k < 1:
+            raise ValueError("k must be >= 1")
+        q_tf = Counter(re.findall(r"[a-z0-9]+", (query or "").lower()))
+        q_weights = {t: tf * self.tfidf_idf[t] for t, tf in q_tf.items() if t in self.tfidf_idf}
+        qnorm = math.sqrt(sum(w * w for w in q_weights.values()))
+        if not qnorm:
             return []
 
-        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:k]
-        doc_ids = [doc_id for doc_id, _ in ranked]
-        placeholders = ",".join("?" for _ in doc_ids)
-        with self._connect() as conn:
-            meta_rows = {
-                int(r["doc_id"]): dict(r)
-                for r in conn.execute(
-                    f"SELECT doc_id, arxiv_id, title, authors, year, categories, abstract, url "
-                    f"FROM papers WHERE doc_id IN ({placeholders})",
-                    doc_ids,
-                ).fetchall()
-            }
+        dots: dict[int, float] = defaultdict(float)
+        for term, qw in q_weights.items():
+            for doc_id, dw in self.tfidf_postings[term].items():
+                dots[doc_id] += qw * dw
 
-        results = []
-        for rank, (doc_id, score) in enumerate(ranked, 1):
-            meta = meta_rows[doc_id]
-            ordered_fields = [f for f in ALL_FIELDS if f in matched_fields[doc_id]]
-            results.append(
-                {
-                    "rank": rank,
-                    "doc_id": doc_id,
-                    "score": round(score, 4),
-                    "matched_fields": ordered_fields,
-                    **meta,
-                }
-            )
-        return results
+        ranked = sorted(
+            ((doc_id, dot / (qnorm * self.tfidf_norms[doc_id])) for doc_id, dot in dots.items()),
+            key=lambda item: (-item[1], item[0]),
+        )[:k]
+        return self._fetch_results(ranked, {doc_id: ["abstract"] for doc_id, _ in ranked})
 
 
-def _fleiss_kappa(item_ratings: list[list[int]], categories: tuple[int, ...] = (0, 1, 2)) -> float | None:
-    """Compute Fleiss' Kappa over items sharing the modal rater count >= 2."""
-    eligible = [r for r in item_ratings if len(r) >= 2]
-    if not eligible:
-        return None
-    modal_n = Counter(len(r) for r in eligible).most_common(1)[0][0]
-    items = [r for r in eligible if len(r) == modal_n]
-    if not items or modal_n < 2:
-        return None
-
-    n_items = len(items)
-    n_raters = modal_n
-    cat_totals = Counter()
-    p_i_sum = 0.0
-    for ratings in items:
-        counts = Counter(ratings)
-        for cat in categories:
-            cat_totals[cat] += counts[cat]
-        p_i_sum += (sum(counts[c] ** 2 for c in categories) - n_raters) / (
-            n_raters * (n_raters - 1)
-        )
-
-    p_bar = p_i_sum / n_items
-    total_assign = n_items * n_raters
-    p_e = sum((cat_totals[c] / total_assign) ** 2 for c in categories)
-    if abs(1.0 - p_e) < 1e-12:
-        return 1.0
-    return (p_bar - p_e) / (1.0 - p_e)
+def _summarize_likert(values: list[str]) -> dict:
+    """Compute numeric mean, sample sd, agree % (4/5), and TM count for Likert items."""
+    nums = [int(v) for v in values if v in ("1", "2", "3", "4", "5")]
+    tm_count = sum(1 for v in values if v == "TM")
+    if not nums:
+        return {"n_numeric": 0, "tm_count": tm_count, "mean": None, "sd": None, "agree_pct": None}
+    return {
+        "n_numeric": len(nums),
+        "tm_count": tm_count,
+        "mean": round(sum(nums) / len(nums), 4),
+        "sd": round(statistics.stdev(nums), 4) if len(nums) >= 2 else 0.0,
+        "agree_pct": round(100.0 * sum(1 for x in nums if x >= 4) / len(nums), 2),
+    }
 
 
-def evaluate_judgements(csv_path: Path | str, k: int = 5) -> dict:
-    """Compute P@k, Strict P@k, MAP@k, MRR, nDCG@k, and inter-annotator agreement."""
+def _distribution(values: list[str], options: tuple[str, ...]) -> list[dict]:
+    counts = Counter(values)
+    total = len(values) or 1
+    return [
+        {"label": opt, "count": counts[opt], "pct": round(100.0 * counts[opt] / total, 2)}
+        for opt in options
+    ]
+
+
+def evaluate_questionnaire(csv_path: Path | str) -> dict:
+    """Summarize A/B questionnaire responses, Likert stats, Wilcoxon p-value, and preferences."""
     path = Path(csv_path)
     empty = {
+        "n_responses": 0,
         "n_respondents": 0,
         "meets_min_20": False,
-        "n_queries": 0,
-        "n_ratings": 0,
-        "macro": {
-            f"precision@{k}": 0.0,
-            f"strict_precision@{k}": 0.0,
-            f"map@{k}": 0.0,
-            "mrr": 0.0,
-            f"ndcg@{k}": 0.0,
+        "overall": {
+            "mean_a": None,
+            "sd_a": None,
+            "mean_b": None,
+            "sd_b": None,
+            "delta": None,
+            "wilcoxon_p": None,
         },
-        "agreement": {
-            "exact_agreement_pct": None,
-            "binary_agreement_pct": None,
-            "fleiss_kappa": None,
+        "statements": [],
+        "preferences": _distribution([], PREFERENCE_OPTIONS),
+        "profile": {
+            "search_freq": _distribution([], SEARCH_FREQ_OPTIONS),
+            "topic_familiarity": _distribution([], FAMILIARITY_OPTIONS),
         },
         "per_query": [],
+        "reasons": [],
     }
     if not path.exists():
         return empty
@@ -372,118 +472,123 @@ def evaluate_judgements(csv_path: Path | str, k: int = 5) -> dict:
     if not rows:
         return empty
 
-    respondents: set[str] = set()
-    query_texts: dict[str, str] = {}
-    grouped: dict[str, dict[tuple[int, int], list[int]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    for row in rows:
-        rid = row["respondent_id"].strip()
-        qid = row["query_id"].strip()
-        rank = int(row["rank"])
-        doc_id = int(row["doc_id"])
-        rel = int(row["relevance"])
-        if rel not in (0, 1, 2):
-            raise ValueError(f"Invalid relevance score {rel}; expected 0, 1, or 2.")
-        respondents.add(rid)
-        query_texts[qid] = row["query_text"].strip()
-        grouped[qid][(rank, doc_id)].append(rel)
-
-    per_query = []
-    all_item_ratings: list[list[int]] = []
-    exact_pairs = exact_match = binary_match = 0
-
-    for qid in sorted(grouped):
-        items = []
-        for (rank, doc_id), rels in sorted(grouped[qid].items()):
-            all_item_ratings.append(rels)
-            n = len(rels)
-            if n >= 2:
-                for i in range(n):
-                    for j in range(i + 1, n):
-                        exact_pairs += 1
-                        if rels[i] == rels[j]:
-                            exact_match += 1
-                        if (rels[i] >= 1) == (rels[j] >= 1):
-                            binary_match += 1
-
-            mean_rel = sum(rels) / n
-            majority_rel = 1 if (sum(1 for r in rels if r >= 1) / n) >= 0.5 else 0
-            strict_rel = 1 if (sum(1 for r in rels if r == 2) / n) >= 0.5 else 0
-            items.append(
-                {
-                    "rank": rank,
-                    "doc_id": doc_id,
-                    "mean_rel": mean_rel,
-                    "majority_rel": majority_rel,
-                    "strict_rel": strict_rel,
-                }
-            )
-
-        top_k = items[:k]
-        p_at_k = sum(d["majority_rel"] for d in top_k) / k
-        strict_p_at_k = sum(d["strict_rel"] for d in top_k) / k
-
-        rel_hits = 0
-        ap_sum = 0.0
-        rr = 0.0
-        for idx, d in enumerate(top_k, 1):
-            if d["majority_rel"]:
-                if rr == 0.0:
-                    rr = 1.0 / idx
-                rel_hits += 1
-                ap_sum += rel_hits / idx
-        ap_at_k = (ap_sum / rel_hits) if rel_hits else 0.0
-
-        dcg = sum(d["mean_rel"] / math.log2(idx + 1) for idx, d in enumerate(top_k, 1))
-        ideal = sorted((d["mean_rel"] for d in items), reverse=True)[:k]
-        idcg = sum(g / math.log2(idx + 1) for idx, g in enumerate(ideal, 1))
-        ndcg = (dcg / idcg) if idcg > 0 else 0.0
-
-        per_query.append(
+    respondents = {r["respondent_id"].strip() for r in rows if r.get("respondent_id")}
+    stmt_cols = [(key, text) for key, text in QUESTIONNAIRE_STATEMENTS]
+    statements_summary = []
+    for key, text in stmt_cols:
+        a_vals = [r[f"a_{key}"].strip() for r in rows]
+        b_vals = [r[f"b_{key}"].strip() for r in rows]
+        sa = _summarize_likert(a_vals)
+        sb = _summarize_likert(b_vals)
+        delta = (
+            round(sb["mean"] - sa["mean"], 4)
+            if sa["mean"] is not None and sb["mean"] is not None
+            else None
+        )
+        statements_summary.append(
             {
-                "query_id": qid,
-                "query_text": query_texts[qid],
-                "n_docs": len(items),
-                f"precision@{k}": round(p_at_k, 4),
-                f"strict_precision@{k}": round(strict_p_at_k, 4),
-                f"ap@{k}": round(ap_at_k, 4),
-                "rr": round(rr, 4),
-                f"ndcg@{k}": round(ndcg, 4),
+                "key": key,
+                "statement": text,
+                "mean_a": sa["mean"],
+                "sd_a": sa["sd"],
+                "agree_pct_a": sa["agree_pct"],
+                "tm_a": sa["tm_count"],
+                "mean_b": sb["mean"],
+                "sd_b": sb["sd"],
+                "agree_pct_b": sb["agree_pct"],
+                "tm_b": sb["tm_count"],
+                "delta": delta,
             }
         )
 
-    nq = len(per_query)
-    kappa = _fleiss_kappa(all_item_ratings)
+    row_a_means: list[float] = []
+    row_b_means: list[float] = []
+    paired_a: list[float] = []
+    paired_b: list[float] = []
+    by_query: dict[str, list[tuple[dict, float | None, float | None]]] = defaultdict(list)
+    reasons = []
+
+    for r in rows:
+        a_nums = [int(r[f"a_{k}"]) for k, _ in stmt_cols if r[f"a_{k}"].strip() in ("1", "2", "3", "4", "5")]
+        b_nums = [int(r[f"b_{k}"]) for k, _ in stmt_cols if r[f"b_{k}"].strip() in ("1", "2", "3", "4", "5")]
+        a_m = (sum(a_nums) / len(a_nums)) if a_nums else None
+        b_m = (sum(b_nums) / len(b_nums)) if b_nums else None
+        if a_m is not None:
+            row_a_means.append(a_m)
+        if b_m is not None:
+            row_b_means.append(b_m)
+        if a_m is not None and b_m is not None:
+            paired_a.append(a_m)
+            paired_b.append(b_m)
+        by_query[r["query_id"].strip()].append((r, a_m, b_m))
+
+        reason_txt = (r.get("reason") or "").strip()
+        if reason_txt:
+            reasons.append(
+                {
+                    "respondent_id": r["respondent_id"].strip(),
+                    "query_id": r["query_id"].strip(),
+                    "preference": r["preference"].strip(),
+                    "reason": reason_txt,
+                }
+            )
+
+    mean_a = round(sum(row_a_means) / len(row_a_means), 4) if row_a_means else None
+    mean_b = round(sum(row_b_means) / len(row_b_means), 4) if row_b_means else None
+    overall_delta = round(mean_b - mean_a, 4) if mean_a is not None and mean_b is not None else None
+
+    wilcoxon_p = None
+    if wilcoxon is not None and len(paired_a) >= 2 and any(abs(b - a) > 1e-12 for a, b in zip(paired_a, paired_b)):
+        try:
+            wilcoxon_p = round(float(wilcoxon(paired_b, paired_a).pvalue), 4)
+        except ValueError:
+            wilcoxon_p = None
+
+    per_query = []
+    for qid in sorted(by_query):
+        items = by_query[qid]
+        qtext = items[0][0]["query_text"].strip()
+        qa = [am for _, am, _ in items if am is not None]
+        qb = [bm for _, _, bm in items if bm is not None]
+        prefs = Counter(r["preference"].strip() for r, _, _ in items)
+        per_query.append(
+            {
+                "query_id": qid,
+                "query_text": qtext,
+                "n_responses": len(items),
+                "mean_a": round(sum(qa) / len(qa), 4) if qa else None,
+                "mean_b": round(sum(qb) / len(qb), 4) if qb else None,
+                "pref_a": prefs["Daftar A"],
+                "pref_b": prefs["Daftar B"],
+                "pref_tie": prefs["Keduanya sama membantu"] + prefs["Keduanya kurang membantu"] + prefs["Tidak dapat menilai"],
+            }
+        )
+
     return {
+        "n_responses": len(rows),
         "n_respondents": len(respondents),
         "meets_min_20": len(respondents) >= 20,
-        "n_queries": nq,
-        "n_ratings": len(rows),
-        "macro": {
-            f"precision@{k}": round(sum(q[f"precision@{k}"] for q in per_query) / nq, 4),
-            f"strict_precision@{k}": round(
-                sum(q[f"strict_precision@{k}"] for q in per_query) / nq, 4
-            ),
-            f"map@{k}": round(sum(q[f"ap@{k}"] for q in per_query) / nq, 4),
-            "mrr": round(sum(q["rr"] for q in per_query) / nq, 4),
-            f"ndcg@{k}": round(sum(q[f"ndcg@{k}"] for q in per_query) / nq, 4),
+        "overall": {
+            "mean_a": mean_a,
+            "sd_a": round(statistics.stdev(row_a_means), 4) if len(row_a_means) >= 2 else 0.0,
+            "mean_b": mean_b,
+            "sd_b": round(statistics.stdev(row_b_means), 4) if len(row_b_means) >= 2 else 0.0,
+            "delta": overall_delta,
+            "wilcoxon_p": wilcoxon_p,
         },
-        "agreement": {
-            "exact_agreement_pct": round(100.0 * exact_match / exact_pairs, 2)
-            if exact_pairs
-            else None,
-            "binary_agreement_pct": round(100.0 * binary_match / exact_pairs, 2)
-            if exact_pairs
-            else None,
-            "fleiss_kappa": round(kappa, 4) if kappa is not None else None,
+        "statements": statements_summary,
+        "preferences": _distribution([r["preference"].strip() for r in rows], PREFERENCE_OPTIONS),
+        "profile": {
+            "search_freq": _distribution([r["search_freq"].strip() for r in rows], SEARCH_FREQ_OPTIONS),
+            "topic_familiarity": _distribution([r["topic_familiarity"].strip() for r in rows], FAMILIARITY_OPTIONS),
         },
         "per_query": per_query,
+        "reasons": reasons,
     }
 
 
 def _self_check() -> None:
-    """Verify preprocessing, multi-field BM25F search, tie-breaking, and evaluation."""
+    """Verify preprocessing, BM25F, TF-IDF baseline, tie-breaking, and A/B evaluation."""
     assert stem_token("networks") == "network"
     assert stem_token("learning") == "learn"
     assert stem_token("queries") == "query"
@@ -498,16 +603,7 @@ def _self_check() -> None:
         with csv_p.open("w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(
                 f,
-                fieldnames=[
-                    "doc_id",
-                    "arxiv_id",
-                    "title",
-                    "authors",
-                    "year",
-                    "categories",
-                    "abstract",
-                    "url",
-                ],
+                fieldnames=["doc_id", "arxiv_id", "title", "authors", "year", "categories", "abstract", "url"],
             )
             w.writeheader()
             w.writerows(
@@ -549,40 +645,27 @@ def _self_check() -> None:
         assert eng.search("") == []
         assert eng.search("the and of") == []
         assert eng.search("zzzzoutofvocabzzzz") == []
+        assert eng.search_tfidf_abstract("") == []
         assert eng.search("Alice May", field="authors")[0]["doc_id"] == 1
         assert eng.search("2024", field="year")[0]["doc_id"] == 1
         assert eng.search("cs.IR", field="categories")[0]["doc_id"] == 1
         assert eng.search("passage ranking", field="abstract")[0]["doc_id"] == 1
-        assert eng.search("neural retrieval")[0]["doc_id"] == 1
+        assert eng.search_tfidf_abstract("passage ranking")[0]["doc_id"] == 1
         tied = eng.search("Graph Transformers", field="title")
         assert [r["doc_id"] for r in tied] == [2, 3]
 
-        eval_p = tmp_dir / "eval.csv"
-        with eval_p.open("w", encoding="utf-8", newline="") as f:
+        q_csv = tmp_dir / "q.csv"
+        with q_csv.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
-            w.writerow(
-                [
-                    "respondent_id",
-                    "respondent_name",
-                    "query_id",
-                    "query_text",
-                    "rank",
-                    "doc_id",
-                    "relevance",
-                    "timestamp",
-                ]
-            )
-            for rid in ("R1", "R2"):
-                for rank, rel in [(1, 2), (2, 1), (3, 0), (4, 0), (5, 0)]:
-                    w.writerow([rid, rid, "Q01", "neural", rank, rank, rel, "2026-01-01"])
-        ev = evaluate_judgements(eval_p, k=5)
+            w.writerow(QUESTIONNAIRE_CSV_HEADER)
+            w.writerow(["R001", "A", "Q01", "test", "Sering", "Cukup familiar", "3", "3", "3", "3", "4", "TM", "5", "5", "4", "4", "5", "5", "Daftar B", "Lebih relevan", "2026-01-01"])
+            w.writerow(["R002", "B", "Q01", "test", "Jarang", "Sedikit familiar", "2", "3", "2", "3", "4", "3", "4", "4", "4", "5", "4", "4", "Daftar B", "", "2026-01-01"])
+        ev = evaluate_questionnaire(q_csv)
         assert ev["n_respondents"] == 2
         assert ev["meets_min_20"] is False
-        assert ev["macro"]["precision@5"] == 0.4
-        assert ev["macro"]["map@5"] == 1.0
-        assert ev["macro"]["mrr"] == 1.0
-        assert ev["macro"]["ndcg@5"] == 1.0
-        assert ev["agreement"]["fleiss_kappa"] == 1.0
+        assert ev["statements"][5]["tm_a"] == 1
+        assert ev["overall"]["mean_b"] > ev["overall"]["mean_a"]
+        assert len(ev["reasons"]) == 1
 
     print("All search_engine self-checks passed.")
 
